@@ -1,0 +1,266 @@
+/* Agua Clara - TEI201, Seccion 7, Grupo 08
+   ESP32 UAI + SEN0189 + OLED + Wi-Fi + 2 reles + 3 LED.
+   LED conectados a CONTACTOS de los reles, no a GPIO adicionales.
+   5V -> COM1; NO1 -> 220 ohm -> verde; NC1 -> COM2;
+   NO2 -> 220 ohm -> rojo; NC2 -> 220 ohm -> blanco.
+   Catodos de los tres LED a GND. Solo baja tension de 5 V.
+   Recalibracion V2 del 01-12-2026: banda de aire ampliada. Modo automatico y seleccion manual en la web.
+   V4: banda de aire ampliada segun pruebas recientes; panel web del color del estado.
+   OLED solo muestra EN ESPERA, ALTA TURBIDEZ o BAJA TURBIDEZ.
+   LED fisicos sin cambios: blanco, rojo y verde.
+   Umbrales empiricos, no son mediciones certificadas de NTU ni potabilidad.
+*/
+#include <WiFi.h>
+#include <WebServer.h>
+#include <Wire.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_SSD1306.h>
+
+constexpr uint8_t PIN_SENSOR = 34;
+constexpr uint8_t PIN_SDA = 19;
+constexpr uint8_t PIN_SCL = 18;
+constexpr uint8_t PIN_RELE1 = 13;
+constexpr uint8_t PIN_RELE2 = 15;
+// Configuracion documentada: reles activos en LOW.
+constexpr uint8_t RELE_ON = LOW;
+constexpr uint8_t RELE_OFF = HIGH;
+// Calibracion empirica 01-12-2026, en mV medidos en GPIO34.
+// Aire reciente: 1627-1920; limpia: 2052-2146;
+// turbia: 1260-1268, 1475-1500, 1572-1597, 1928-1955.
+// El aire inicial 2019-2035 queda fuera de la banda de espera.
+// Una muestra turbia puede coincidir con la banda de aire: no hay
+// detector independiente de inmersion. Usar modo manual si ocurre.
+constexpr uint16_t AIRE_MIN = 1612;
+constexpr uint16_t AIRE_MAX = 1924;
+constexpr uint16_t UMBRAL_LIMPIA = 2044;
+constexpr uint16_t H_AIRE_MIN = 8;
+constexpr uint16_t H_AIRE_MAX = 2;
+constexpr uint16_t H_LIMPIA = 4;
+constexpr uint8_t N_MUESTRAS = 30;
+constexpr uint8_t CONFIRMACIONES = 5;
+constexpr unsigned long INTERVALO = 10;
+const char* SSID = "AguaClara";
+const char* PASS = "aguaclara123";
+
+Adafruit_SSD1306 display(128, 64, &Wire, -1);
+WebServer server(80);
+enum Estado { ESPERA, BAJA, ALTA };
+Estado estado = ESPERA;
+Estado candidato = ESPERA;
+enum Modo { AUTO, SONDA_EN_AGUA, SONDA_AL_AIRE };
+Modo modo = AUTO;
+const char* nombreModo() {
+  switch (modo) {
+    case SONDA_EN_AGUA: return "MANUAL: EN AGUA";
+    case SONDA_AL_AIRE: return "MANUAL: AL AIRE";
+    default: return "AUTOMATICO";
+  }
+}
+uint16_t voltajeMV = 0;
+uint32_t suma = 0;
+uint8_t muestras = 0, confirmaciones = 0;
+unsigned long ultimaMuestra = 0;
+bool oledOK = false, hayLectura = false;
+
+const char* nombreEstado() {
+  switch (estado) {
+    case BAJA: return "TURBIDEZ BAJA";
+    case ALTA: return "TURBIDEZ ALTA";
+    default: return "EN ESPERA";
+  }
+}
+const char* colorLED() {
+  switch (estado) {
+    case BAJA: return "VERDE";
+    case ALTA: return "ROJO";
+    default: return "BLANCO";
+  }
+}
+const char* colorWeb() {
+  switch (estado) {
+    case BAJA: return "#2563eb";
+    case ALTA: return "#dc2626";
+    default: return "#ffffff";
+  }
+}
+
+void aplicarReles() {
+  // Desactivar primero la salida que no corresponde al estado.
+  // En ESPERA ambos quedan desactivados y el blanco recibe 5 V por NC1 y NC2.
+  if (estado != BAJA) digitalWrite(PIN_RELE1, RELE_OFF);
+  if (estado != ALTA) digitalWrite(PIN_RELE2, RELE_OFF);
+  if (estado == BAJA) digitalWrite(PIN_RELE1, RELE_ON);
+  if (estado == ALTA) digitalWrite(PIN_RELE2, RELE_ON);
+}
+
+// La banda de aire esta entre dos zonas de turbidez alta.
+// La histeresis depende del estado vigente; cinco promedios consecutivos
+// del mismo candidato (unos 1.5 s) evitan conmutaciones por ruido.
+Estado estimarEstado(uint16_t mv) {
+  if (modo == SONDA_AL_AIRE) return ESPERA;
+  if (modo == AUTO) {
+    uint16_t inferior = estado == ESPERA ? AIRE_MIN - H_AIRE_MIN : AIRE_MIN + H_AIRE_MIN;
+    uint16_t superior = estado == ESPERA ? AIRE_MAX + H_AIRE_MAX : AIRE_MAX - H_AIRE_MAX;
+    if (mv >= inferior && mv <= superior) return ESPERA;
+  }
+  uint16_t limite = estado == BAJA ? UMBRAL_LIMPIA - H_LIMPIA : UMBRAL_LIMPIA + H_LIMPIA;
+  return mv >= limite ? BAJA : ALTA;
+}
+
+void clasificar(uint16_t mv) {
+  Estado nuevo = estimarEstado(mv);
+  if (nuevo == estado) {
+    candidato = estado;
+    confirmaciones = 0;
+    return;
+  }
+  if (nuevo != candidato) {
+    candidato = nuevo;
+    confirmaciones = 1;
+  } else if (confirmaciones < CONFIRMACIONES) {
+    ++confirmaciones;
+  }
+  if (confirmaciones >= CONFIRMACIONES) {
+    estado = candidato;
+    confirmaciones = 0;
+  }
+}
+
+void textoCentradoOLED(const char* texto, int16_t y) {
+  int16_t x1, y1;
+  uint16_t w, h;
+  display.getTextBounds(texto, 0, y, &x1, &y1, &w, &h);
+  display.setCursor((128 - (int16_t)w) / 2 - x1, y);
+  display.print(texto);
+}
+
+void actualizarOLED() {
+  if (!oledOK) return;
+  display.clearDisplay();
+  display.setTextColor(SSD1306_WHITE);
+  display.setTextSize(2);
+  display.setTextWrap(false);
+  if (estado == ESPERA) {
+    textoCentradoOLED("EN", 12);
+    textoCentradoOLED("ESPERA", 36);
+  } else {
+    textoCentradoOLED(estado == ALTA ? "ALTA" : "BAJA", 12);
+    textoCentradoOLED("TURBIDEZ", 36);
+  }
+  display.display();
+}
+
+const char* textoWeb() {
+  switch (estado) {
+    case BAJA: return "BAJA TURBIDEZ";
+    case ALTA: return "ALTA TURBIDEZ";
+    default: return "EN ESPERA";
+  }
+}
+
+void atenderWeb() {
+  String html;
+  html.reserve(4100);
+  html = "<!DOCTYPE html><html lang='es'><head><meta charset='utf-8'>"
+         "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+         "<meta http-equiv='refresh' content='3'><title>Agua Clara</title>"
+         "<style>body{font-family:Arial,sans-serif;background:#102536;color:#fff;"
+         "text-align:center;margin:0;padding:24px}main{max-width:420px;margin:auto}"
+         ".panel{background:#19394d;border-radius:16px;padding:24px;margin:16px 0}"
+         ".valor{font-size:42px;font-weight:bold}"
+         ".estado{border-radius:12px;padding:24px 8px;margin:0 0 20px;"
+         "font-size:27px;font-weight:bold;letter-spacing:.4px;border:1px solid #ffffff55}"
+         "small{color:#bfdbef}"
+         "button{padding:11px;margin:4px;border:0;border-radius:8px;font-size:15px;cursor:pointer}"
+         "form{display:inline-block}</style>"
+         "</head><body><main><h1>Agua Clara</h1>"
+         "<p>Monitor de turbidez</p><div class='panel'>";
+  html += "<div class='estado' style='background:";
+  html += colorWeb();
+  html += ";color:";
+  html += (estado == ESPERA ? "#142536" : "#ffffff");
+  html += "'>";
+  html += textoWeb();
+  html += "</div><div class='valor'>";
+  html += hayLectura ? String(voltajeMV / 1000.0, 3) : String("---");
+  html += " V</div><p>LED f&iacute;sico esperado: ";
+  html += colorLED();
+  html += "</p><p>Rel&eacute; 1: ";
+  html += (estado == BAJA ? "ACTIVADO" : "APAGADO");
+  html += "</p><p>Rel&eacute; 2: ";
+  html += (estado == ALTA ? "ACTIVADO" : "APAGADO");
+  html += "</p><p>Modo: ";
+  html += nombreModo();
+  html += "</p></div><div class='panel'><p>Seleccion de presencia de agua</p>"
+          "<form method='POST' action='/modo?m=auto'><button>Automatico</button></form>"
+          "<form method='POST' action='/modo?m=agua'><button>Sonda en agua</button></form>"
+          "<form method='POST' action='/modo?m=aire'><button>Sonda al aire</button></form>"
+          "<p><small>En modo automatico, aire y ciertas muestras turbias pueden confundirse. "
+          "En modo manual, el usuario indica si la sonda esta en agua.</small></p></div>"
+          "<small>Actualizaci&oacute;n cada 3 segundos. "
+          "Indicador relativo; no certifica potabilidad. "
+          "Colores web: blanco (espera), rojo (alta), azul (baja). "
+          "El LED f&iacute;sico de turbidez baja sigue siendo verde; su estado se infiere del comando."
+          "</small></main></body></html>";
+  server.sendHeader("Cache-Control", "no-store");
+  server.send(200, "text/html; charset=utf-8", html);
+}
+
+void cambiarModo() {
+  String m = server.arg("m");
+  if (m == "auto") modo = AUTO;
+  else if (m == "agua") modo = SONDA_EN_AGUA;
+  else if (m == "aire") modo = SONDA_AL_AIRE;
+  else { server.send(400, "text/plain", "Modo invalido"); return; }
+  candidato = estado;
+  confirmaciones = 0;
+  server.sendHeader("Location", "/", true);
+  server.send(303, "text/plain", "");
+}
+
+void setup() {
+  // Preparar nivel OFF antes de habilitar las salidas.
+  digitalWrite(PIN_RELE1, RELE_OFF);
+  digitalWrite(PIN_RELE2, RELE_OFF);
+  pinMode(PIN_RELE1, OUTPUT);
+  pinMode(PIN_RELE2, OUTPUT);
+  aplicarReles();
+  Serial.begin(115200);
+  pinMode(PIN_SENSOR, INPUT);
+  analogReadResolution(12);
+  analogSetPinAttenuation(PIN_SENSOR, ADC_11db);
+  Wire.begin(PIN_SDA, PIN_SCL);
+  oledOK = display.begin(SSD1306_SWITCHCAPVCC, 0x3C);
+  if (!oledOK) Serial.println("OLED no detectada; revisar I2C y alimentacion.");
+  actualizarOLED();
+  WiFi.mode(WIFI_AP);
+  if (WiFi.softAP(SSID, PASS)) {
+    Serial.print("Wi-Fi AguaClara: http://");
+    Serial.println(WiFi.softAPIP());
+  } else Serial.println("No se pudo iniciar Wi-Fi.");
+  server.on("/", HTTP_GET, atenderWeb);
+  server.on("/modo", HTTP_POST, cambiarModo);
+  server.begin();
+  Serial.println("Agua Clara V4: LED blanco en espera, verde baja, rojo alta; web blanco, azul y rojo.");
+}
+
+void loop() {
+  server.handleClient();
+  unsigned long ahora = millis();
+  if (ahora - ultimaMuestra < INTERVALO) return;
+  ultimaMuestra = ahora;
+  suma += analogReadMilliVolts(PIN_SENSOR);
+  if (++muestras < N_MUESTRAS) return;
+  voltajeMV = (suma + N_MUESTRAS / 2) / N_MUESTRAS;
+  suma = 0;
+  muestras = 0;
+  hayLectura = true;
+  Estado anterior = estado;
+  clasificar(voltajeMV);
+  if (estado != anterior) aplicarReles();
+  actualizarOLED();
+  Serial.printf("%u mV | %s | R1:%s | R2:%s | LED esperado:%s | %s\n",
+                (unsigned)voltajeMV, nombreEstado(),
+                estado == BAJA ? "ON" : "OFF",
+                estado == ALTA ? "ON" : "OFF", colorLED(), nombreModo());
+}
